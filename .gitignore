@@ -1,0 +1,23 @@
+# datasets
+dataset/
+*.zip
+*.tar
+*.gz
+*.bz2
+
+# checkpoints / outputs
+checkpoints/
+finetune_checkpoints/
+submission_results/
+
+# python cache
+__pycache__/
+*.pyc
+
+# envs
+venv/
+env/
+.venv/
+
+# mac
+.DS_Store
