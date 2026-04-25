@@ -238,16 +238,19 @@ class GCNetAdaBins(nn.Module):
         B, C, H, W = left_feat.shape
         D = self.maxdisp // 2
 
-        cost = left_feat.new_zeros((B, C * 2, D, H, W))
+        # Pad right feature with D-1 zeros on the left → [B, C, H, W+D-1]
+        right_padded = F.pad(right_feat, (D - 1, 0))
 
-        for d in range(D):
-            if d > 0:
-                cost[:, :C, d, :, d:] = left_feat[:, :, :, d:]
-                cost[:, C:, d, :, d:] = right_feat[:, :, :, :-d]
-            else:
-                cost[:, :C, d, :, :] = left_feat
-                cost[:, C:, d, :, :] = right_feat
+        # Unfold along width: produces [B, C, H, D, W] where index d gives
+        # right_feat shifted by d (zero-padded for invalid positions).
+        # unfold gives windows in ascending shift order, flip reverses to
+        # match disparity index d = shift amount.
+        right_shifted = right_padded.unfold(3, W, 1).flip(3)  # [B, C, H, D, W]
+        right_shifted = right_shifted.permute(0, 1, 3, 2, 4).contiguous()  # [B, C, D, H, W]
 
+        left_expanded = left_feat.unsqueeze(2).expand(B, C, D, H, W)
+
+        cost = torch.cat([left_expanded, right_shifted], dim=1)  # [B, 2C, D, H, W]
         return cost.contiguous()
 
     def forward(self, left, right):
@@ -264,7 +267,7 @@ class GCNetAdaBins(nn.Module):
             out_w=left.size(3)
         )
 
-        return pred_disp, bin_centers, attn
+        return pred_disp, bin_centers, attn, raw_cost
 
 
 def stackhourglass(maxdisp):
