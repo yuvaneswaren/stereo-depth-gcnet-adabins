@@ -6,155 +6,239 @@ import torch
 import torch.optim as optim
 import torch.nn.functional as F
 
+# ---- updated imports ----
 from dataloader import listflowfile as lt
-from dataloader import SecenFlowLoader as DA
+from dataloader import SceneFlowLoader as DA
+from dataloader import SampledSceneFlowLoader as SDA   # NEW: sampled loader
 from models import *
 
 parser = argparse.ArgumentParser(description='GC-Net + AdaBins-style stereo training')
 
-parser.add_argument('--maxdisp', type=int, default=192, help='maximum disparity')
-parser.add_argument('--model', default='stackhourglass', help='kept for repo compatibility')
-parser.add_argument('--datapath', required=True, help='Scene Flow root path')
-parser.add_argument('--epochs', type=int, default=10, help='number of epochs to train')
-parser.add_argument('--loadmodel', default=None, help='load checkpoint')
-parser.add_argument('--savemodel', default='./checkpoints', help='save directory')
-parser.add_argument('--batchsize', type=int, default=2, help='training batch size')
-parser.add_argument('--test_batchsize', type=int, default=1, help='test batch size')
-parser.add_argument('--seed', type=int, default=1, help='random seed')
-parser.add_argument('--num_workers', type=int, default=2, help='train dataloader workers')
-parser.add_argument('--test_num_workers', type=int, default=1, help='test dataloader workers')
-parser.add_argument('--lr', type=float, default=0.001, help='learning rate')
-parser.add_argument('--alpha', type=float, default=0.1, help='Chamfer loss weight')
-parser.add_argument('--eps', type=float, default=1e-6, help='stability epsilon for SiLog')
-parser.add_argument('--gt_bin_samples', type=int, default=64, help='number of GT disparity samples per image for Chamfer')
+parser.add_argument('--maxdisp',          type=int,   default=192,
+                    help='maximum disparity')
+parser.add_argument('--model',            default='stackhourglass',
+                    help='kept for repo compatibility')
+parser.add_argument('--datapath',         default=None,
+                    help='Scene Flow root path (used when NOT using --sampled_list)')
+
+# ---- NEW argument ----
+parser.add_argument('--sampled_list',     default=None,
+                    help='Path to sampled_1000.json produced by '
+                         'compute_depth_distribution.py. '
+                         'When supplied, --datapath is ignored for the '
+                         'train split and only the 1,000 sampled images '
+                         'are used for training.')
+
+parser.add_argument('--epochs',           type=int,   default=10,
+                    help='number of epochs to train')
+parser.add_argument('--loadmodel',        default=None,
+                    help='load checkpoint')
+parser.add_argument('--savemodel',        default='./checkpoints',
+                    help='save directory')
+parser.add_argument('--batchsize',        type=int,   default=2,
+                    help='training batch size')
+parser.add_argument('--test_batchsize',   type=int,   default=1,
+                    help='test batch size')
+parser.add_argument('--seed',             type=int,   default=1,
+                    help='random seed')
+parser.add_argument('--num_workers',      type=int,   default=2,
+                    help='train dataloader workers')
+parser.add_argument('--test_num_workers', type=int,   default=1,
+                    help='test dataloader workers')
+parser.add_argument('--lr',               type=float, default=0.001,
+                    help='learning rate')
+parser.add_argument('--alpha',            type=float, default=0.1,
+                    help='Chamfer loss weight')
+parser.add_argument('--eps',              type=float, default=1e-6,
+                    help='stability epsilon for SiLog')
+parser.add_argument('--gt_bin_samples',   type=int,   default=64,
+                    help='number of GT disparity samples per image for Chamfer')
 
 args = parser.parse_args()
+
+# ---- validate arguments ----
+if args.sampled_list is None and args.datapath is None:
+    raise ValueError('You must supply either --datapath or --sampled_list.')
 
 torch.manual_seed(args.seed)
 
 if torch.cuda.is_available():
-    device = torch.device("cuda")
+    device = torch.device('cuda')
 else:
-    device = torch.device("cpu")
+    device = torch.device('cpu')
 
-print("Using device:", device)
+print('Using device:', device)
 
 os.makedirs(args.savemodel, exist_ok=True)
 
-# ---------------- Dataset ----------------
-all_left_img, all_right_img, all_left_disp, \
-test_left_img, test_right_img, test_left_disp = lt.dataloader(args.datapath)
 
-TrainImgLoader = torch.utils.data.DataLoader(
-    DA.myImageFloder(all_left_img, all_right_img, all_left_disp, True),
-    batch_size=args.batchsize,
-    shuffle=True,
-    num_workers=args.num_workers,
-    drop_last=False
-)
+# ------------------------------------------------------------------ #
+#  Dataset                                                             #
+# ------------------------------------------------------------------ #
+if args.sampled_list is not None:
+    # ---- NEW path: use the 1,000 stratified-sampled images ----
+    print('\n[Dataset] Using SAMPLED list:', args.sampled_list)
+    TrainImgLoader = torch.utils.data.DataLoader(
+        SDA.myImageFloder(args.sampled_list, training=True),
+        batch_size=args.batchsize,
+        shuffle=True,
+        num_workers=args.num_workers,
+        drop_last=False
+    )
 
-TestImgLoader = torch.utils.data.DataLoader(
-    DA.myImageFloder(test_left_img, test_right_img, test_left_disp, False),
-    batch_size=args.test_batchsize,
-    shuffle=False,
-    num_workers=args.test_num_workers,
-    drop_last=False
-)
+    # For the test split we still need datapath if provided; otherwise
+    # use a validation subset of the sampled list (last 10 %).
+    if args.datapath is not None:
+        _, _, _, test_left_img, test_right_img, test_left_disp = \
+            lt.dataloader(args.datapath)
+        TestImgLoader = torch.utils.data.DataLoader(
+            DA.myImageFloder(test_left_img, test_right_img, test_left_disp, False),
+            batch_size=args.test_batchsize,
+            shuffle=False,
+            num_workers=args.test_num_workers,
+            drop_last=False
+        )
+        print('[Dataset] Test split loaded from full Scene Flow (datapath).')
+    else:
+        # Use the last 10 % of sampled images as a lightweight val set
+        import json
+        with open(args.sampled_list, 'r') as f:
+            all_entries = json.load(f)
+        split      = int(len(all_entries) * 0.9)
+        val_entries = all_entries[split:]
 
-# ---------------- Model ----------------
+        import tempfile, json as _json
+        tmp = tempfile.NamedTemporaryFile(
+            mode='w', suffix='.json', delete=False)
+        _json.dump(val_entries, tmp)
+        tmp.close()
+        TestImgLoader = torch.utils.data.DataLoader(
+            SDA.myImageFloder(tmp.name, training=False),
+            batch_size=args.test_batchsize,
+            shuffle=False,
+            num_workers=args.test_num_workers,
+            drop_last=False
+        )
+        print('[Dataset] Test split = last 10 % of sampled list '
+              '({} images).'.format(len(val_entries)))
+
+else:
+    # ---- ORIGINAL path: use full ~35,000-image dataset ----
+    print('\n[Dataset] Using FULL Scene Flow dataset from:', args.datapath)
+    all_left_img, all_right_img, all_left_disp, \
+    test_left_img, test_right_img, test_left_disp = lt.dataloader(args.datapath)
+
+    TrainImgLoader = torch.utils.data.DataLoader(
+        DA.myImageFloder(all_left_img, all_right_img, all_left_disp, True),
+        batch_size=args.batchsize,
+        shuffle=True,
+        num_workers=args.num_workers,
+        drop_last=False
+    )
+    TestImgLoader = torch.utils.data.DataLoader(
+        DA.myImageFloder(test_left_img, test_right_img, test_left_disp, False),
+        batch_size=args.test_batchsize,
+        shuffle=False,
+        num_workers=args.test_num_workers,
+        drop_last=False
+    )
+
+print('[Dataset] Train batches: {}  |  Test batches: {}'.format(
+    len(TrainImgLoader), len(TestImgLoader)))
+
+
+# ------------------------------------------------------------------ #
+#  Model                                                               #
+# ------------------------------------------------------------------ #
 if args.model == 'stackhourglass':
     model = stackhourglass(args.maxdisp)
 elif args.model == 'basic':
     model = basic(args.maxdisp)
 else:
-    raise ValueError("Unknown model: {}".format(args.model))
+    raise ValueError('Unknown model: {}'.format(args.model))
 
 model = model.to(device)
 
 if args.loadmodel is not None:
-    print("Loading pretrained model:", args.loadmodel)
+    print('Loading pretrained model:', args.loadmodel)
     state = torch.load(args.loadmodel, map_location=device)
     model.load_state_dict(state['state_dict'])
 
-print('Number of model parameters: {}'.format(sum(p.numel() for p in model.parameters())))
+print('Number of model parameters: {:,}'.format(
+    sum(p.numel() for p in model.parameters())))
 
 optimizer = optim.Adam(model.parameters(), lr=args.lr, betas=(0.9, 0.999))
 
 
+# ------------------------------------------------------------------ #
+#  Loss functions (unchanged from original)                            #
+# ------------------------------------------------------------------ #
 def compute_mask(disp_true):
     return (disp_true > 0) & (disp_true < args.maxdisp)
 
 
 def silog_loss(pred, target, mask, eps=1e-6):
-    pred_valid = pred[mask].clamp_min(eps)
+    pred_valid   = pred[mask].clamp_min(eps)
     target_valid = target[mask].clamp_min(eps)
-
     g = torch.log(pred_valid) - torch.log(target_valid)
     return torch.sqrt(torch.mean(g * g) - 0.85 * (torch.mean(g) ** 2) + eps)
 
 
 def sample_gt_bins(disp_true, mask, num_samples=64):
-    """
-    Build image-level GT disparity samples for Chamfer loss.
-    Returns [B, num_samples]
-    """
-    B = disp_true.shape[0]
+    """Build image-level GT disparity samples for Chamfer loss.
+    Returns [B, num_samples]"""
+    B       = disp_true.shape[0]
     samples = []
-
     for b in range(B):
         vals = disp_true[b][mask[b]]
         if vals.numel() == 0:
-            vals = torch.zeros(num_samples, device=disp_true.device, dtype=disp_true.dtype)
+            vals = torch.zeros(num_samples,
+                               device=disp_true.device,
+                               dtype=disp_true.dtype)
         else:
             vals_sorted, _ = torch.sort(vals)
             if vals_sorted.numel() >= num_samples:
-                idx = torch.linspace(
-                    0, vals_sorted.numel() - 1,
-                    steps=num_samples,
-                    device=disp_true.device
-                ).long()
+                idx  = torch.linspace(0, vals_sorted.numel() - 1,
+                                      steps=num_samples,
+                                      device=disp_true.device).long()
                 vals = vals_sorted[idx]
             else:
                 pad_count = num_samples - vals_sorted.numel()
-                pad_vals = vals_sorted[-1].repeat(pad_count)
-                vals = torch.cat([vals_sorted, pad_vals], dim=0)
+                vals      = torch.cat(
+                    [vals_sorted, vals_sorted[-1].repeat(pad_count)], dim=0)
         samples.append(vals.unsqueeze(0))
-
-    return torch.cat(samples, dim=0)  # [B, num_samples]
+    return torch.cat(samples, dim=0)   # [B, num_samples]
 
 
 def chamfer_1d_loss(pred_centers, gt_samples):
-    """
-    pred_centers: [B, K]
-    gt_samples:   [B, M]
-    """
-    dist = torch.abs(pred_centers.unsqueeze(2) - gt_samples.unsqueeze(1))  # [B,K,M]
-
-    pred_to_gt = dist.min(dim=2)[0]   # [B,K]
-    gt_to_pred = dist.min(dim=1)[0]   # [B,M]
-
+    """pred_centers: [B,K]  gt_samples: [B,M]"""
+    dist        = torch.abs(pred_centers.unsqueeze(2) -
+                            gt_samples.unsqueeze(1))   # [B,K,M]
+    pred_to_gt  = dist.min(dim=2)[0]                   # [B,K]
+    gt_to_pred  = dist.min(dim=1)[0]                   # [B,M]
     return pred_to_gt.mean() + gt_to_pred.mean()
 
 
+# ------------------------------------------------------------------ #
+#  Train / Test steps (unchanged)                                      #
+# ------------------------------------------------------------------ #
 def train(imgL, imgR, disp_true):
     model.train()
-
-    imgL = imgL.to(device)
-    imgR = imgR.to(device)
+    imgL      = imgL.to(device)
+    imgR      = imgR.to(device)
     disp_true = disp_true.to(device)
-
-    mask = compute_mask(disp_true)
+    mask      = compute_mask(disp_true)
 
     optimizer.zero_grad()
 
-    pred_disp, bin_centers, attn = model(imgL, imgR)   # pred: [B,1,H,W]
-    pred_disp = torch.squeeze(pred_disp, 1)            # [B,H,W]
+    pred_disp, bin_centers, attn = model(imgL, imgR)
+    pred_disp = torch.squeeze(pred_disp, 1)
 
     if mask.sum() == 0:
         return 0.0, 0.0, 0.0
 
-    loss_silog = silog_loss(pred_disp, disp_true, mask, eps=args.eps)
-    gt_samples = sample_gt_bins(disp_true, mask, num_samples=args.gt_bin_samples)
+    loss_silog   = silog_loss(pred_disp, disp_true, mask, eps=args.eps)
+    gt_samples   = sample_gt_bins(disp_true, mask, num_samples=args.gt_bin_samples)
     loss_chamfer = chamfer_1d_loss(bin_centers, gt_samples)
 
     loss = loss_silog + args.alpha * loss_chamfer
@@ -166,16 +250,14 @@ def train(imgL, imgR, disp_true):
 
 def test(imgL, imgR, disp_true):
     model.eval()
-
-    imgL = imgL.to(device)
-    imgR = imgR.to(device)
+    imgL      = imgL.to(device)
+    imgR      = imgR.to(device)
     disp_true = disp_true.to(device)
 
     if imgL.shape[2] % 16 != 0:
         top_pad = ((imgL.shape[2] // 16) + 1) * 16 - imgL.shape[2]
     else:
         top_pad = 0
-
     if imgL.shape[3] % 16 != 0:
         right_pad = ((imgL.shape[3] // 16) + 1) * 16 - imgL.shape[3]
     else:
@@ -188,10 +270,8 @@ def test(imgL, imgR, disp_true):
         pred_disp, bin_centers, attn = model(imgL_pad, imgR_pad)
         pred_disp = torch.squeeze(pred_disp, 1)
 
-    if top_pad != 0:
-        pred_disp = pred_disp[:, top_pad:, :]
-    if right_pad != 0:
-        pred_disp = pred_disp[:, :, :-right_pad]
+    if top_pad   != 0: pred_disp = pred_disp[:, top_pad:, :]
+    if right_pad != 0: pred_disp = pred_disp[:, :, :-right_pad]
 
     mask = compute_mask(disp_true)
     if mask.sum() == 0:
@@ -201,24 +281,23 @@ def test(imgL, imgR, disp_true):
 
 
 def adjust_learning_rate(optimizer, epoch):
-    if epoch < 200:
-        lr = args.lr
-    else:
-        lr = args.lr * 0.1
-
-    print("Learning rate =", lr)
+    lr = args.lr if epoch < 200 else args.lr * 0.1
+    print('Learning rate =', lr)
     for param_group in optimizer.param_groups:
         param_group['lr'] = lr
 
 
+# ------------------------------------------------------------------ #
+#  Main loop                                                           #
+# ------------------------------------------------------------------ #
 def main():
     start_full_time = time.time()
 
     for epoch in range(args.epochs):
         print('This is {}-th epoch'.format(epoch))
-        total_train_loss = 0.0
-        total_silog_loss = 0.0
-        total_chamfer_loss = 0.0
+        total_train_loss    = 0.0
+        total_silog_loss    = 0.0
+        total_chamfer_loss  = 0.0
 
         adjust_learning_rate(optimizer, epoch)
 
@@ -227,34 +306,30 @@ def main():
             start_time = time.time()
             loss, silog_val, chamfer_val = train(imgL_crop, imgR_crop, disp_crop_L)
 
-            print(
-                'Iter {} total = {:.4f}, silog = {:.4f}, chamfer = {:.4f}, time = {:.2f}'.format(
-                    batch_idx, loss, silog_val, chamfer_val, time.time() - start_time
-                )
-            )
+            print('Iter {} total = {:.4f}, silog = {:.4f}, '
+                  'chamfer = {:.4f}, time = {:.2f}'.format(
+                      batch_idx, loss, silog_val, chamfer_val,
+                      time.time() - start_time))
 
-            total_train_loss += loss
-            total_silog_loss += silog_val
+            total_train_loss   += loss
+            total_silog_loss   += silog_val
             total_chamfer_loss += chamfer_val
 
-        avg_train_loss = total_train_loss / len(TrainImgLoader)
-        avg_silog_loss = total_silog_loss / len(TrainImgLoader)
-        avg_chamfer_loss = total_chamfer_loss / len(TrainImgLoader)
+        n = len(TrainImgLoader)
+        print('epoch {} avg total loss = {:.4f}'.format(epoch, total_train_loss   / n))
+        print('epoch {} avg silog loss = {:.4f}'.format(epoch, total_silog_loss   / n))
+        print('epoch {} avg chamfer    = {:.4f}'.format(epoch, total_chamfer_loss / n))
 
-        print('epoch {} avg total training loss = {:.4f}'.format(epoch, avg_train_loss))
-        print('epoch {} avg silog loss = {:.4f}'.format(epoch, avg_silog_loss))
-        print('epoch {} avg chamfer loss = {:.4f}'.format(epoch, avg_chamfer_loss))
-
-        savefilename = os.path.join(args.savemodel, 'checkpoint_{}.tar'.format(epoch))
         torch.save({
-            'epoch': epoch,
-            'state_dict': model.state_dict(),
-            'train_loss': avg_train_loss,
-            'silog_loss': avg_silog_loss,
-            'chamfer_loss': avg_chamfer_loss,
-        }, savefilename)
+            'epoch':         epoch,
+            'state_dict':    model.state_dict(),
+            'train_loss':    total_train_loss   / n,
+            'silog_loss':    total_silog_loss   / n,
+            'chamfer_loss':  total_chamfer_loss / n,
+        }, os.path.join(args.savemodel, 'checkpoint_{}.tar'.format(epoch)))
 
-    print('full training time = {:.2f} HR'.format((time.time() - start_full_time) / 3600.0))
+    print('full training time = {:.2f} HR'.format(
+        (time.time() - start_full_time) / 3600.0))
 
     # -------- test --------
     total_test_loss = 0.0
@@ -266,10 +341,8 @@ def main():
     avg_test_loss = total_test_loss / len(TestImgLoader)
     print('total test loss = {:.4f}'.format(avg_test_loss))
 
-    savefilename = os.path.join(args.savemodel, 'testinformation.tar')
-    torch.save({
-        'test_loss': avg_test_loss,
-    }, savefilename)
+    torch.save({'test_loss': avg_test_loss},
+               os.path.join(args.savemodel, 'testinformation.tar'))
 
 
 if __name__ == '__main__':
