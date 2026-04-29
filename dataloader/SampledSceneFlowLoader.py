@@ -104,7 +104,7 @@ class myImageFloder(data.Dataset):
 
         if self.training:
             w, h   = left_img.size
-            th, tw = 256, 512
+            th, tw = 256, 384
 
             # guard against images smaller than the crop size
             tw = min(tw, w)

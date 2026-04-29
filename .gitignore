@@ -1,9 +1,18 @@
 # datasets
 dataset/
+monkaa_test_300/
+*.pfm
 *.zip
 *.tar
 *.gz
 *.bz2
+
+# sampled / split JSON files
+sampled_*.json
+
+# logs and output images
+finetune_log.txt
+comparison*.png
 
 # checkpoints / outputs
 checkpoints/
