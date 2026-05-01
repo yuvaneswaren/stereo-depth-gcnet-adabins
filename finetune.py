@@ -1,5 +1,6 @@
 from __future__ import print_function
 import argparse
+import gc
 import os
 import copy
 import time
@@ -33,6 +34,8 @@ parser.add_argument('--eps',              type=float, default=1e-6)
 parser.add_argument('--gt_bin_samples',   type=int,   default=64)
 parser.add_argument('--patience',         type=int,   default=10,
                     help='early stopping: epochs without improvement before stopping')
+parser.add_argument('--clip_grad',        type=float, default=1.0,
+                    help='max gradient norm for clipping (0 = disabled)')
 
 args = parser.parse_args()
 
@@ -58,13 +61,15 @@ print('[Dataset] Train pairs: {}  |  Val pairs: {}'.format(
 TrainImgLoader = torch.utils.data.DataLoader(
     DA.myImageFloder(all_left_img, all_right_img, all_left_disp, True),
     batch_size=args.batchsize, shuffle=True,
-    num_workers=args.num_workers, drop_last=False
+    num_workers=args.num_workers, drop_last=False,
+    persistent_workers=(args.num_workers > 0)
 )
 
 ValImgLoader = torch.utils.data.DataLoader(
     DA.myImageFloder(val_left_img, val_right_img, val_left_disp, False),
     batch_size=args.test_batchsize, shuffle=False,
-    num_workers=args.test_num_workers, drop_last=False
+    num_workers=args.test_num_workers, drop_last=False,
+    persistent_workers=(args.test_num_workers > 0)
 )
 
 if args.model == 'stackhourglass':
@@ -76,11 +81,16 @@ else:
 
 model = model.to(device)
 
+loaded_best_error = float('inf')
 if args.loadmodel is not None:
     print('Loading checkpoint:', args.loadmodel)
     state = torch.load(args.loadmodel, map_location=device, weights_only=False)
     model.load_state_dict(state['state_dict'])
-    print('  Model weights loaded.')
+    if 'val_3px_error' in state:
+        loaded_best_error = state['val_3px_error'] / 100.0
+        print('  Model weights loaded. Seeding best_error = {:.3f}%'.format(state['val_3px_error']))
+    else:
+        print('  Model weights loaded.')
 
 print('Number of model parameters: {:,}'.format(
     sum(p.numel() for p in model.parameters())))
@@ -171,6 +181,9 @@ def train(imgL, imgR, disp_true):
         loss         = loss_silog + args.alpha * loss_chamfer + args.beta * loss_aux
 
     scaler.scale(loss).backward()
+    if args.clip_grad > 0:
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
     scaler.step(optimizer)
     scaler.update()
 
@@ -182,11 +195,10 @@ def validate(imgL, imgR, disp_true):
     imgL = imgL.to(device)
     imgR = imgR.to(device)
 
-    with torch.no_grad():
-        with autocast(device_type='cuda'):
-            pred_disp, _, _, _ = model(imgL, imgR)
+    with torch.no_grad(), autocast(device_type='cuda'):
+        pred_disp, _, _, _ = model(imgL, imgR)
 
-    pred_disp = torch.squeeze(pred_disp, 1).detach().cpu().numpy()
+    pred_disp = torch.squeeze(pred_disp, 1).float().detach().cpu().numpy()
     true_disp = copy.deepcopy(disp_true.numpy())
 
     index = np.argwhere(true_disp > 0)
@@ -215,7 +227,7 @@ def adjust_learning_rate(optimizer, epoch):
 #  Main loop                                                           #
 # ------------------------------------------------------------------ #
 def main():
-    best_error       = float('inf')
+    best_error       = loaded_best_error
     best_epoch       = -1
     patience_counter = 0
     start_full_time  = time.time()
@@ -248,10 +260,13 @@ def main():
         print('epoch {} avg chamfer= {:.4f}'.format(epoch, total_chamfer_loss / n))
         print('epoch {} avg aux    = {:.4f}'.format(epoch, total_aux_loss     / n))
 
+        gc.collect()
+        torch.cuda.empty_cache()
         for batch_idx, (imgL, imgR, disp_L) in enumerate(ValImgLoader):
             val_err = validate(imgL, imgR, disp_L)
             print('Val iter {} 3-px error = {:.3f}%'.format(batch_idx, val_err * 100.0))
             total_val_error += val_err
+        torch.cuda.empty_cache()
 
         avg_val_error = total_val_error / len(ValImgLoader)
         print('epoch {} avg 3-px error = {:.3f}%'.format(epoch, avg_val_error * 100.0))

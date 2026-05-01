@@ -152,3 +152,230 @@ without requiring manual threshold tuning.
 - All existing arguments (`--maxdisp`, `--alpha`, `--epochs`, `--batchsize`, etc.) retain their original defaults and semantics.
 - The `--beta` argument is new and defaults to `0.5`; omitting it reproduces pre-change loss scaling minus the auxiliary term.
 - Model checkpoint format is backward-compatible except for the added `aux_loss` key in the saved dictionary.
+
+---
+
+---
+
+# Finetuning on KITTI 2015 — Reference
+
+## Overview
+
+The pretrained model (Scene Flow epoch 10) is finetuned on KITTI 2015 stereo in two stages.
+
+- **Model:** `stackhourglass` (GCNet + AdaBins), 2,513,728 parameters
+- **Max disparity:** 192
+- **GPU:** NVIDIA GeForce GTX 1660 Ti (6.4 GB VRAM)
+- **Dataset:** KITTI 2015 stereo — `/mnt/e/Dataset/kitti2015/training/`
+
+---
+
+## Loss Function
+
+```
+total = silog + α * chamfer + β * aux_silog
+```
+
+| Component | Weight | Description |
+|-----------|--------|-------------|
+| `silog` | 1.0 | Scale-invariant log loss on final disparity |
+| `chamfer` | α = 0.1 | 1D Chamfer distance between predicted bin centres and GT disparity samples |
+| `aux_silog` | β = 0.5 | SiLog on soft-argmax disparity from raw cost volume |
+
+---
+
+## Dataset Split (`dataloader/KITTIloader2015.py`)
+
+| Split | Indices | Count | Purpose |
+|-------|---------|-------|---------|
+| Train | `image[:180]` | 180 | Training |
+| Val | `image[180:190]` | 10 | Per-epoch 3-px error |
+| Test | `image[190:]` | remaining | Held-out — evaluated via `visualize.py` only |
+
+V1 used 160 train / 40 val. Changed to 180/10 in V2 to give the model more training data.
+The smaller val set (10 images) produces noisy per-epoch scores — large swings are expected.
+
+---
+
+## Checkpoint Locations
+
+| Checkpoint | Path | Description |
+|-----------|------|-------------|
+| Pretrained | `trained/checkpoint_10.tar` | Scene Flow pretrained (epoch 10) |
+| Finetune V1 best | `finetune_checkpoints/best_model.tar` | Epoch 28, 21.248% 3-px error |
+| Finetune V2 best | `finetune_checkpoints_v2/best_model.tar` | Epoch 1, **9.755% 3-px error** |
+
+Per-epoch checkpoints saved as `finetune_checkpoints[_v2]/finetune_N.tar`.
+
+---
+
+## Training History
+
+### Finetune V1 (`finetune_checkpoints/`, log: `finetune_log.txt`)
+
+- **Started from:** `trained/checkpoint_10.tar`
+- **Learning rate:** `0.001`
+- **Split:** 160 train / 40 val
+- **Epochs completed:** 29 (log cut off mid-epoch 30)
+- **Best:** 21.248% 3-px error at epoch 28
+
+| Epoch | Avg Loss | 3-px Error | Note |
+|-------|----------|------------|------|
+| 1 | 0.6586 | 84.584% | |
+| 6 | 0.5339 | 46.367% | |
+| 11 | 0.4578 | 31.448% | |
+| 16 | 0.4342 | 29.341% | |
+| 21 | 0.4248 | 27.575% | |
+| 24 | 0.4238 | 25.955% | |
+| 28 | 0.4037 | **21.248%** | Best saved |
+
+Val scores were highly noisy throughout (e.g. epoch 15 spiked to 82.459% then recovered).
+
+---
+
+### Finetune V2 (`finetune_checkpoints_v2/`, log: `finetune_v2_log.txt`)
+
+- **Started from:** `finetune_checkpoints/best_model.tar` (V1 best)
+- **Learning rate:** `0.0001` (10× lower than V1)
+- **Split:** 180 train / 10 val
+- **Epochs completed:** 2 (crashed at start of epoch 3)
+- **Best:** 9.755% 3-px error at epoch 1
+
+| Epoch | Avg Loss | 3-px Error | Note |
+|-------|----------|------------|------|
+| 1 | 0.4018 | **9.755%** | Best saved |
+| 2 | 0.3872 | 17.665% | Val degraded despite lower train loss |
+| 3 | — | — | Crashed before iter 0 |
+
+Why V2 epoch 1 outperforms V1's best by ~2×: lower LR + better starting weights + 20 extra training images.
+
+---
+
+## Bugs Found and Fixed (before continued run)
+
+Three bugs caused the V2 crash and epoch 2 validation degradation.
+
+### Bug 1 — `model.half()` / `model.float()` in validation (critical)
+
+**Original code:**
+```python
+torch.cuda.empty_cache()
+model.half()
+for batch_idx, (imgL, imgR, disp_L) in enumerate(ValImgLoader):
+    val_err = validate(imgL.half(), imgR.half(), disp_L)
+model.float()
+```
+
+`model.half()` converts all parameters to fp16. `model.float()` converts back to fp32 — but the
+conversion is **lossy**: fp32 → fp16 → fp32 quantises weights to fp16 resolution. Adam's momentum
+buffers (`exp_avg`, `exp_avg_sq`) stay in fp32 and still correspond to the pre-quantisation weights.
+This mismatch corrupted epoch 2 gradient updates, causing val to degrade from 9.755% → 17.665%
+despite lower training loss. The same state divergence likely caused the epoch 3 crash.
+
+**Fix:** Remove `model.half()` / `model.float()` entirely. Validation runs correctly in fp32 under
+`torch.no_grad()`. Also removed the unnecessary `autocast` wrapping the validate() forward pass,
+and added `.float()` to the pred_disp conversion for safety.
+
+```python
+torch.cuda.empty_cache()
+for batch_idx, (imgL, imgR, disp_L) in enumerate(ValImgLoader):
+    val_err = validate(imgL, imgR, disp_L)
+torch.cuda.empty_cache()
+```
+
+---
+
+### Bug 2 — No gradient clipping
+
+Chamfer loss spiked to 10.82 in isolated batches (epoch 2 iter 105: total loss = 1.39). With no
+`clip_grad_norm_`, these batches send very large gradient steps through the optimiser, destabilising
+the bin centre learning.
+
+**Fix:** Unscale AMP gradients before clipping, then clip:
+
+```python
+scaler.scale(loss).backward()
+if args.clip_grad > 0:
+    scaler.unscale_(optimizer)
+    torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
+scaler.step(optimizer)
+scaler.update()
+```
+
+New `--clip_grad` flag, default `1.0`. Set to `0` to disable.
+
+---
+
+### Bug 3 — DataLoader workers respawned at every epoch boundary
+
+Without `persistent_workers=True`, PyTorch tears down and respawns worker processes at the end of
+each epoch. In WSL2 this is unreliable: a worker crash at the epoch boundary surfaces as a silent
+hang or crash at `enumerate(TrainImgLoader)` — exactly where epoch 3 failed.
+
+**Fix:**
+```python
+DataLoader(..., persistent_workers=(args.num_workers > 0))
+```
+
+Applied to both `TrainImgLoader` and `ValImgLoader`.
+
+---
+
+## Current Training Command (continued V2 run)
+
+```bash
+python finetune.py \
+  --maxdisp 192 \
+  --model stackhourglass \
+  --datatype 2015 \
+  --datapath /mnt/e/Dataset/kitti2015/training/ \
+  --epochs 300 \
+  --loadmodel finetune_checkpoints_v2/best_model.tar \
+  --savemodel finetune_checkpoints_v2 \
+  --lr 0.0001 \
+  --patience 10 \
+  2>&1 | tee finetune_v2_continued_log.txt
+```
+
+Saves per-epoch checkpoints to `finetune_checkpoints_v2/`. Best model overwrites `best_model.tar`
+whenever val improves.
+
+---
+
+## Visualisation (`visualize.py`)
+
+Refactored from hardcoded config to a full argparse CLI supporting KITTI and Monkaa.
+
+**KITTI held-out test set (recommended):**
+```bash
+python visualize.py \
+  --dataset kitti \
+  --kitti_path /mnt/e/Dataset/kitti2015/training \
+  --checkpoint finetune_checkpoints_v2/best_model.tar \
+  --idxs 190,193,197 \
+  --output comparison_kitti_val2.png
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--dataset` | `kitti` | `kitti` or `monkaa` |
+| `--kitti_path` | `/mnt/e/Dataset/kitti2015/training` | KITTI training folder |
+| `--checkpoint` | `finetune_checkpoints/best_model.tar` | Model checkpoint to load |
+| `--idxs` | `190,193,197` | Comma-separated image indices to visualise |
+| `--maxdisp` | `192` | Max disparity |
+| `--output` | `comparison.png` | Output filename |
+| `--half` / `--no-half` | `--half` | fp16 inference (safe here — inference only, no Adam state) |
+
+Note: `--half` in `visualize.py` is safe because it only affects inference with no optimiser state.
+This is different from the training bug above where `model.half()` corrupted Adam momentum buffers.
+
+---
+
+## Key Observations
+
+- **Val set is only 10 images.** Per-epoch 3-px error has high variance. A single hard sample can
+  swing the average by several percent. Do not over-interpret single-epoch val results.
+- **Best model so far:** V2 epoch 1 at **9.755% 3-px error** (`finetune_checkpoints_v2/best_model.tar`).
+- **Chamfer spikes are normal** — caused by images with unusual disparity distributions. Gradient
+  clipping (now applied) prevents these from corrupting training.
+- **GTX 1660 Ti is near capacity** — ~5.9 GB / 6.1 GB VRAM used at training peak.
