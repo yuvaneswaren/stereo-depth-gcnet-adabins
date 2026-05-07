@@ -1,167 +1,137 @@
-# Pyramid Stereo Matching Network
+# stereo-depth-gcnet-adabins
 
-This repository contains the code (in PyTorch) for "[Pyramid Stereo Matching Network](https://arxiv.org/abs/1803.08669)" paper (CVPR 2018) by [Jia-Ren Chang](https://jiarenchang.github.io/) and [Yong-Sheng Chen](https://people.cs.nctu.edu.tw/~yschen/).
+Stereo depth estimation using **GCNet** (geometry and context network) combined with **Adaptive Bins** for disparity regression, finetuned on KITTI 2015.
 
-#### changelog
-2020/12/20: Update PSMNet: now support torch 1.6.0 / torchvision 0.5.0 and python 3.7, Removed inconsistent indentation.
+## Overview
 
-2020/12/20: Our proposed Real-Time Stereo can be found here [Real-time Stereo](https://github.com/JiaRenChang/RealtimeStereo).
-### Citation
+The model builds a 4D cost volume from left/right stereo features, regularizes it with a 3D CNN (stacked hourglass), and produces a disparity map via Adaptive Bins — learning per-image, per-pixel bin attention rather than a fixed soft-argmax regression.
+
+**Best result:** 7.71% 3-px error on KITTI 2015 val (finetune V5, epoch 11).
+
+| Checkpoint | Val 3-px Error |
+|---|---|
+| `checkpoints/best_model_v5.tar` | **7.71%** |
+| `checkpoints/best_model_v2.tar` | 8.01% |
+
+## Architecture
+
+The model (`stackhourglass` in `models/stackhourglass.py`) is a GCNet + AdaBins hybrid:
+
+- **Feature extraction** — shared encoder producing left/right feature maps
+- **Cost volume** — 4D concatenation volume of shape `[B, 2C, D/2, H/2, W/2]`, built via vectorized `unfold`/`flip` (no Python loop)
+- **3D regularizer** — stacked hourglass 3D CNN producing refined cost volume
+- **AdaBins head** — predicts adaptive bin centres and per-pixel attention weights; final disparity is the attention-weighted sum of bin centres
+
+**Model size:** 2,513,728 parameters | **Max disparity:** 192
+
+### Key modifications over the original GCNet
+
+| # | Change | Why |
+|---|---|---|
+| 1 | Vectorized cost volume (`unfold`/`flip`) | Eliminated 96-step Python loop; keeps all ops on GPU |
+| 2 | Auxiliary soft-argmax loss on raw cost volume | Gives the 3D regularizer a direct gradient signal; without it those layers receive no supervision |
+| 3 | CosineAnnealingLR replaces step decay | Original decay only triggered at epoch ≥ 200 — never fired for default runs |
+
+See `CHANGES.md` for full details on each modification.
+
+## Loss Function
+
 ```
-@inproceedings{chang2018pyramid,
-  title={Pyramid Stereo Matching Network},
-  author={Chang, Jia-Ren and Chen, Yong-Sheng},
-  booktitle={Proceedings of the IEEE Conference on Computer Vision and Pattern Recognition},
-  pages={5410--5418},
-  year={2018}
-}
+total = silog + α × chamfer + β × aux_silog
 ```
 
-## Contents
+| Term | Weight | Description |
+|---|---|---|
+| `silog` | 1.0 | Scale-invariant log loss on final disparity |
+| `chamfer` | α = 0.1 | 1D Chamfer distance between predicted bin centres and GT disparity samples |
+| `aux_silog` | β = 0.5 | SiLog on soft-argmax disparity from raw cost volume |
 
-1. [Introduction](#introduction)
-2. [Usage](#usage)
-3. [Results](#results)
-4. [Contacts](#contacts)
+## Requirements
 
-## Introduction
-
-Recent work has shown that depth estimation from a stereo pair of images can be formulated as a supervised learning task to be resolved with convolutional neural networks (CNNs). However, current architectures rely on patch-based Siamese networks, lacking the means to exploit context information for finding correspondence in illposed regions. To tackle this problem, we propose PSMNet, a pyramid stereo matching network consisting of two main modules: spatial pyramid pooling and 3D CNN. The spatial pyramid pooling module takes advantage of the capacity of global context information by aggregating context in different scales and locations to form a cost volume. The 3D CNN learns to regularize cost volume using stacked multiple hourglass networks in conjunction with intermediate supervision.
-
-<img align="center" src="https://user-images.githubusercontent.com/11732099/43501836-1d32897c-958a-11e8-8083-ad41ec26be17.jpg">
+- Python 3.7+
+- PyTorch 1.6+
+- torchvision
+- scipy, PIL
 
 ## Usage
 
-### Dependencies
+### Pretrain on Scene Flow
 
-- [Python 3.7](https://www.python.org/downloads/)
-- [PyTorch(1.6.0+)](http://pytorch.org)
-- torchvision 0.5.0
-- [KITTI Stereo](http://www.cvlibs.net/datasets/kitti/eval_stereo.php)
-- [Scene Flow](https://lmb.informatik.uni-freiburg.de/resources/datasets/SceneFlowDatasets.en.html)
-
-```
-Usage of Scene Flow dataset
-Download RGB cleanpass images and its disparity for three subset: FlyingThings3D, Driving, and Monkaa.
-Put them in the same folder.
-And rename the folder as: "driving_frames_cleanpass", "driving_disparity", "monkaa_frames_cleanpass", "monkaa_disparity", "frames_cleanpass", "frames_disparity".
-```
-### Notice
-1. Warning of upsample function in PyTorch 0.4.1+: add "align_corners=True" to upsample functions.
-2. Output disparity may be better with multipling by 1.17. Reported from issues [#135](https://github.com/JiaRenChang/PSMNet/issues/135) and [#113](https://github.com/JiaRenChang/PSMNet/issues/113).
-
-### Train
-As an example, use the following command to train a PSMNet on Scene Flow
-
-```
-python main.py --maxdisp 192 \
-               --model stackhourglass \
-               --datapath (your scene flow data folder)\
-               --epochs 10 \
-               --loadmodel (optional)\
-               --savemodel (path for saving model)
+```bash
+python main.py \
+  --maxdisp 192 \
+  --model stackhourglass \
+  --datapath /path/to/sceneflow \
+  --epochs 10 \
+  --savemodel checkpoints/
 ```
 
-As another example, use the following command to finetune a PSMNet on KITTI 2015
+### Finetune on KITTI 2015
 
-```
-python finetune.py --maxdisp 192 \
-                   --model stackhourglass \
-                   --datatype 2015 \
-                   --datapath (KITTI 2015 training data folder) \
-                   --epochs 300 \
-                   --loadmodel (pretrained PSMNet) \
-                   --savemodel (path for saving model)
-```
-You can also see those examples in run.sh.
-
-### Evaluation
-Use the following command to evaluate the trained PSMNet on KITTI 2015 test data
-
-```
-python submission.py --maxdisp 192 \
-                     --model stackhourglass \
-                     --KITTI 2015 \
-                     --datapath (KITTI 2015 test data folder) \
-                     --loadmodel (finetuned PSMNet) \
+```bash
+python finetune.py \
+  --maxdisp 192 \
+  --model stackhourglass \
+  --datatype 2015 \
+  --datapath /path/to/kitti2015/training \
+  --epochs 300 \
+  --loadmodel checkpoints/best_model_v5.tar \
+  --savemodel finetune_checkpoints/ \
+  --lr 0.0001 \
+  --patience 10
 ```
 
-### Finetuned Models (GCNet + AdaBins)
+### Visualize predictions
 
-The two best finetuned checkpoints from this project are included in `checkpoints/`. Both were finetuned on KITTI 2015 stereo from a Scene Flow pretrained base. **V5 is slightly better than V2.**
+```bash
+python visualize.py \
+  --checkpoint checkpoints/best_model_v5.tar \
+  --dataset kitti \
+  --kitti_path /path/to/kitti2015/training \
+  --idxs 191,195,199 \
+  --output results/comparison.png
+```
 
-| Checkpoint | File | 3-px Error (KITTI 2015 val) |
+| Flag | Default | Description |
 |---|---|---|
-| Finetune V5 (best) | `checkpoints/best_model_v5.tar` | 7.713% |
-| Finetune V2 | `checkpoints/best_model_v2.tar` | 8.006% |
+| `--checkpoint` | `finetune_checkpoints/best_model.tar` | Model to load |
+| `--dataset` | `kitti` | `kitti` or `monkaa` |
+| `--idxs` | `190,193,197` | Comma-separated image indices |
+| `--half` / `--no-half` | `--half` | fp16 inference |
+| `--median_k` | `5` | Median filter kernel size (0 to disable) |
+| `--lr_thresh` | `1.0` | Left-right consistency threshold (px) |
 
-To load a checkpoint:
-```python
-state = torch.load('checkpoints/best_model_v5.tar')
-model.load_state_dict(state['state_dict'])
+### Run on your own stereo pair
+
+```bash
+python Test_img.py \
+  --loadmodel checkpoints/best_model_v5.tar \
+  --leftimg left.png \
+  --rightimg right.png
 ```
 
-See `FINETUNING_RESULTS.md` and `CHANGES.md` for full training details and architecture modifications.
+## Dataset Split (KITTI 2015)
 
----
-
-### Pretrained Model
-※NOTE: The pretrained model were saved in .tar; however, you don't need to untar it. Use torch.load() to load it.
-
-Update: 2018/9/6 We released the pre-trained KITTI 2012 model.
-
-Update: 2021/9/22 a pretrained model using torch 1.8.1 (the previous model weight are trained torch 0.4.1)
-
-| KITTI 2015 |  Scene Flow | KITTI 2012 | Scene Flow (torch 1.8.1)
-|---|---|---|---|
-|[Google Drive](https://drive.google.com/file/d/1pHWjmhKMG4ffCrpcsp_MTXMJXhgl3kF9/view?usp=sharing)|[Google Drive](https://drive.google.com/file/d/1xoqkQ2NXik1TML_FMUTNZJFAHrhLdKZG/view?usp=sharing)|[Google Drive](https://drive.google.com/file/d/1p4eJ2xDzvQxaqB20A_MmSP9-KORBX1pZ/view?usp=sharing)| [Google Drive](https://drive.google.com/file/d/1NDKrWHkwgMKtDwynXVU12emK3G5d5kkp/view?usp=sharing)
-
-### Test on your own stereo pair
-```
-python Test_img.py --loadmodel (finetuned PSMNet) --leftimg ./left.png --rightimg ./right.png
-```
+| Split | Indices | Count |
+|---|---|---|
+| Train | `[0:180]` | 180 |
+| Val | `[180:190]` | 10 |
+| Test (held-out) | `[190:]` | remaining |
 
 ## Results
 
-### Evaluation of PSMNet with different settings
-<img align="center" src="https://user-images.githubusercontent.com/11732099/37817886-45a12ece-2eb3-11e8-8254-ae92c723b2f6.png">
+Qualitative comparison on the held-out KITTI 2015 test set (left image → GT disparity → predicted disparity → error map):
 
-※Note that the reported 3-px validation errors were calculated using KITTI's official matlab code, not our code.
+**Finetune V5 best (epoch 11, 7.71% val 3-px error)**
+![V5 results](results/finetune_v5_best_epoch11_val7.71pct.png)
 
-### Results on KITTI 2015 leaderboard
-[Leaderboard Link](http://www.cvlibs.net/datasets/kitti/eval_scene_flow.php?benchmark=stereo)
+**Finetune V2 best (epoch 19, 8.01% val 3-px error)**
+![V2 results](results/finetune_v2_best_epoch19_val8.01pct.png)
 
-| Method | D1-all (All) | D1-all (Noc)| Runtime (s) |
-|---|---|---|---|
-| PSMNet | 2.32 % | 2.14 % | 0.41 |
-| [iResNet-i2](https://arxiv.org/abs/1712.01039) | 2.44 % | 2.19 % | 0.12 |
-| [GC-Net](https://arxiv.org/abs/1703.04309) | 2.87 % | 2.61 % | 0.90 |
-| [MC-CNN](https://github.com/jzbontar/mc-cnn) | 3.89 % | 3.33 % | 67 |
+## Finetuning History
 
-### Qualitative results
-#### Left image
-<img align="center" src="http://www.cvlibs.net/datasets/kitti/results/efb9db97938e12a20b9c95ce593f633dd63a2744/image_0/000004_10.png">
+Full per-epoch metrics are in `FINETUNING_RESULTS.md`. Training ran in multiple phases:
 
-#### Predicted disparity
-<img align="center" src="http://www.cvlibs.net/datasets/kitti/results/efb9db97938e12a20b9c95ce593f633dd63a2744/result_disp_img_0/000004_10.png">
-
-#### Error
-<img align="center" src="http://www.cvlibs.net/datasets/kitti/results/efb9db97938e12a20b9c95ce593f633dd63a2744/errors_disp_img_0/000004_10.png">
-
-### Visualization of Receptive Field
-We visualize the receptive fields of different settings of PSMNet, full setting and baseline.
-
-Full setting: dilated conv, SPP, stacked hourglass
-
-Baseline: no dilated conv, no SPP, no stacked hourglass
-
-The receptive fields were calculated for the pixel at image center, indicated by the red cross.
-
-<img align="center" src="https://user-images.githubusercontent.com/11732099/37876179-6d6dd97e-307b-11e8-803e-bcdbec29fb94.png">
-
-
-
-## Contacts
-followwar@gmail.com
-
-Any discussions or concerns are welcomed!
+- **V1** — 28 epochs from Scene Flow pretrained base; best 21.25% 3-px error
+- **V2** — 19 epochs continuing from V1 best; reached **8.01%**
+- **V5** — 21 epochs continuing from V2 best with updated loss weights; reached **7.71%**
