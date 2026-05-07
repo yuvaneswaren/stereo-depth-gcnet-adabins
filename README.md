@@ -92,8 +92,8 @@ The two best finetuned checkpoints from this project are included in `checkpoint
 
 | Checkpoint | File | 3-px Error (KITTI 2015 val) |
 |---|---|---|
-| Finetune V5 (best) | `checkpoints/best_model_v5.tar` | best overall result |
-| Finetune V2 | `checkpoints/best_model_v2.tar` | 9.755% |
+| Finetune V5 (best) | `checkpoints/best_model_v5.tar` | 7.713% |
+| Finetune V2 | `checkpoints/best_model_v2.tar` | 8.006% |
 
 To load a checkpoint:
 ```python
