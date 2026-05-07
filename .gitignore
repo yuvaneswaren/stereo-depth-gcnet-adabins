@@ -12,17 +12,18 @@ sampled_*.json
 
 # logs and output images
 finetune*.txt
-comparison*.png
-presentation_*.png
-*loss*final*.png
-*sample*.png
+/comparison*.png
+/presentation_*.png
+/*loss*final*.png
+/*sample*.png
 
 # WSL metadata
 *:Zone.Identifier
 
 # checkpoints / outputs
 checkpoints/
-finetune_checkpoints/
+finetune_checkpoints*/
+test_samples_v5/
 submission_results/
 
 # python cache
