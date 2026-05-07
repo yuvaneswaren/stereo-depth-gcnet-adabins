@@ -4,6 +4,8 @@ monkaa_test_300/
 *.pfm
 *.zip
 *.tar
+!checkpoints/best_model_v2.tar
+!checkpoints/best_model_v5.tar
 *.gz
 *.bz2
 
@@ -21,7 +23,8 @@ sampled_*.json
 *:Zone.Identifier
 
 # checkpoints / outputs
-checkpoints/
+checkpoints/checkpoint_*.tar
+checkpoints/testinformation.tar
 finetune_checkpoints*/
 test_samples_v5/
 submission_results/

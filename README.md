@@ -86,6 +86,25 @@ python submission.py --maxdisp 192 \
                      --loadmodel (finetuned PSMNet) \
 ```
 
+### Finetuned Models (GCNet + AdaBins)
+
+The two best finetuned checkpoints from this project are included in `checkpoints/`. Both were finetuned on KITTI 2015 stereo from a Scene Flow pretrained base. **V5 is slightly better than V2.**
+
+| Checkpoint | File | 3-px Error (KITTI 2015 val) |
+|---|---|---|
+| Finetune V5 (best) | `checkpoints/best_model_v5.tar` | best overall result |
+| Finetune V2 | `checkpoints/best_model_v2.tar` | 9.755% |
+
+To load a checkpoint:
+```python
+state = torch.load('checkpoints/best_model_v5.tar')
+model.load_state_dict(state['state_dict'])
+```
+
+See `FINETUNING_RESULTS.md` and `CHANGES.md` for full training details and architecture modifications.
+
+---
+
 ### Pretrained Model
 ※NOTE: The pretrained model were saved in .tar; however, you don't need to untar it. Use torch.load() to load it.
 
