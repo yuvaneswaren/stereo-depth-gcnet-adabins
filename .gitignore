@@ -11,7 +11,7 @@ monkaa_test_300/
 sampled_*.json
 
 # logs and output images
-finetune*.txt
+/finetune*.txt
 /comparison*.png
 /presentation_*.png
 /*loss*final*.png
